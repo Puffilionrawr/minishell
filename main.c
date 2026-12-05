@@ -2,13 +2,46 @@
 #include <string.h>
 #include <stdlib.h>    // exit()
 #include <unistd.h>    // fork(), execvp(), pipe(), dup2(), close(), chdir()
-#include <sys/wait.h>  // waitpid()
+#include <sys/wait.h>  // waitpid(), WNOHANG
 #include <fcntl.h>     // open(), O_WRONLY, O_CREAT, O_TRUNC
 
 #define MAX_INPUT 1024
 #define MAX_ARGS 64
+#define MAX_HISTORY 50
 
-// 1. Memecah satu baris teks menjadi array kata (token)
+// Penyimpanan riwayat perintah di memori (statis agar bebas memory leak)
+char riwayat[MAX_HISTORY][MAX_INPUT];
+int jumlah_riwayat = 0;
+
+// 1. Menyimpan perintah ke daftar riwayat
+void simpan_riwayat(const char *perintah) {
+    if (jumlah_riwayat < MAX_HISTORY) {
+        snprintf(riwayat[jumlah_riwayat], MAX_INPUT, "%s", perintah);
+        jumlah_riwayat++;
+    } else {
+        // Jika penuh, geser semua riwayat ke atas dan buang yang paling lama
+        for (int i = 1; i < MAX_HISTORY; i++) {
+            strcpy(riwayat[i - 1], riwayat[i]);
+        }
+        snprintf(riwayat[MAX_HISTORY - 1], MAX_INPUT, "%s", perintah);
+    }
+}
+
+// 2. Menampilkan seluruh riwayat perintah
+void tampilkan_riwayat(void) {
+    for (int i = 0; i < jumlah_riwayat; i++) {
+        printf("%d  %s\n", i + 1, riwayat[i]);
+    }
+}
+
+// 3. Membersihkan proses anak background yang sudah selesai (anti-zombie)
+void bersihkan_zombie(void) {
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
+        // Loop terus berjalan selama masih ada proses anak yang selesai
+    }
+}
+
+// 4. Memecah satu baris teks menjadi array kata (token)
 void pecah_input(char *baris, char **args) {
     int i = 0;
     char *token = strtok(baris, " \t");
@@ -20,7 +53,7 @@ void pecah_input(char *baris, char **args) {
     args[i] = NULL;
 }
 
-// 2. Menangani perintah bawaan (exit dan cd)
+// 5. Menangani perintah bawaan (exit, cd, history)
 // Nilai balik: -1 keluar shell, 1 perintah bawaan selesai, 0 bukan bawaan
 int tangani_builtin(char **args) {
     if (strcmp(args[0], "exit") == 0) {
@@ -37,10 +70,15 @@ int tangani_builtin(char **args) {
         return 1;
     }
 
+    if (strcmp(args[0], "history") == 0) {
+        tampilkan_riwayat();
+        return 1;
+    }
+
     return 0;
 }
 
-// 3. Mencari posisi simbol '|' di dalam daftar argumen
+// 6. Mencari posisi simbol '|' di dalam daftar argumen
 int cari_pipe(char **args) {
     for (int j = 0; args[j] != NULL; j++) {
         if (strcmp(args[j], "|") == 0) {
@@ -50,17 +88,15 @@ int cari_pipe(char **args) {
     return -1;
 }
 
-// 4. Menjalankan dua perintah yang dihubungkan dengan pipe '|'
+// 7. Menjalankan dua perintah yang dihubungkan dengan pipe '|'
 void jalankan_pipe(char **args, int pipe_idx) {
     if (pipe_idx == 0 || args[pipe_idx + 1] == NULL) {
         printf("mysh: format pipe salah (contoh: ls | grep txt)\n");
         return;
     }
 
-    // Potong perintah kiri di posisi '|'
     args[pipe_idx] = NULL;
 
-    // Salin perintah kanan ke array args2
     char *args2[MAX_ARGS];
     int k = 0;
     for (int m = pipe_idx + 1; args[m] != NULL && k < MAX_ARGS - 1; m++) {
@@ -75,7 +111,6 @@ void jalankan_pipe(char **args, int pipe_idx) {
         return;
     }
 
-    // Anak 1: jalankan perintah kiri (output -> pipa)
     pid_t pid1 = fork();
     if (pid1 < 0) {
         perror("fork");
@@ -91,7 +126,6 @@ void jalankan_pipe(char **args, int pipe_idx) {
         exit(1);
     }
 
-    // Anak 2: jalankan perintah kanan (input <- pipa)
     pid_t pid2 = fork();
     if (pid2 < 0) {
         perror("fork");
@@ -108,15 +142,31 @@ void jalankan_pipe(char **args, int pipe_idx) {
         exit(1);
     }
 
-    // Induk: tutup kedua ujung pipa, lalu tunggu kedua anak selesai
     close(fd[0]);
     close(fd[1]);
     waitpid(pid1, NULL, 0);
     waitpid(pid2, NULL, 0);
 }
 
-// 5. Menjalankan perintah tunggal (mendukung redirect output '>')
+// 8. Menjalankan perintah tunggal (mendukung redirect '>' dan background '&')
 void jalankan_perintah(char **args) {
+    // Cek apakah token terakhir adalah '&' (background)
+    int is_background = 0;
+    int last_idx = 0;
+    while (args[last_idx] != NULL) {
+        last_idx++;
+    }
+    if (last_idx > 0 && strcmp(args[last_idx - 1], "&") == 0) {
+        is_background = 1;
+        args[last_idx - 1] = NULL; // Hapus '&' dari daftar argumen
+    }
+
+    if (args[0] == NULL) {
+        printf("mysh: tidak ada perintah sebelum &\n");
+        return;
+    }
+
+    // Cek tanda redirect output '>'
     char *file_output = NULL;
     int syntax_error = 0;
 
@@ -158,17 +208,24 @@ void jalankan_perintah(char **args) {
         perror("mysh");
         exit(1);
     } else {
-        int status;
-        waitpid(pid, &status, 0);
+        if (is_background) {
+            printf("[Background] PID: %d\n", pid);
+        } else {
+            int status;
+            waitpid(pid, &status, 0);
+        }
     }
 }
 
-// Fungsi utama: hanya mengatur alur siklus shell
 int main(void) {
     char baris[MAX_INPUT];
+    char baris_asli[MAX_INPUT];
     char *args[MAX_ARGS];
 
     while (1) {
+        // Bersihkan proses background yang sudah selesai sebelum menampilkan prompt
+        bersihkan_zombie();
+
         printf("mysh> ");
         fflush(stdout);
 
@@ -178,11 +235,18 @@ int main(void) {
         }
 
         baris[strcspn(baris, "\n")] = '\0';
+
+        // Salin teks utuh SEBELUM strtok() memotongnya dengan '\0'
+        strcpy(baris_asli, baris);
+
         pecah_input(baris, args);
 
         if (args[0] == NULL) {
             continue;
         }
+
+        // Simpan ke riwayat hanya jika input tidak kosong
+        simpan_riwayat(baris_asli);
 
         int status_builtin = tangani_builtin(args);
         if (status_builtin == -1) {
