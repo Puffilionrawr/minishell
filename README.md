@@ -85,17 +85,12 @@ Kode dipecah secara modular agar setiap fungsi memiliki satu tanggung jawab:
 
 ## Penulis
 
-* **Nama:** [Annabel A. D. C. Moore]
-* **NIM:** [2607411046]
+* **Nama/NIM:** [Annabel A. D. C. Moore] - [2607411046]
 
-* **Nama:** [Galih Swara]
-* **NIM:** [2607411083]
+* **Nama/NIM:** [Galih Swara] - [2607411083]
 
-* **Nama:** [Muhammad Bincar Aulia Lubis]
-* **NIM:** [2607411074]
+* **Nama/NIM:** [Muhammad Bincar Aulia Lubis] - [2607411074]
 
-* **Nama:** [ANeilo Febrian Utomo]
-* **NIM:** [2607411047]
+* **Nama/NIM:** [Neilo Febrian Utomo] - [2607411047]
 
-* **Nama:** [Praditya Putra]
-* **NIM:** [2607411042]
+* **Nama/NIM:** [Praditya Putra] - [2607411042]
