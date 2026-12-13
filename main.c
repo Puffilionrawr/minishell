@@ -4,6 +4,7 @@
 #include <unistd.h>    // fork(), execvp(), pipe(), dup2(), close(), chdir()
 #include <sys/wait.h>  // waitpid(), WNOHANG
 #include <fcntl.h>     // open(), O_WRONLY, O_CREAT, O_TRUNC
+#include <signal.h>    // signal(), SIGINT, SIG_IGN, SIG_DFL
 
 #define MAX_INPUT 1024
 #define MAX_ARGS 64
@@ -12,6 +13,20 @@
 // Penyimpanan riwayat perintah di memori (statis agar bebas memory leak)
 char riwayat[MAX_HISTORY][MAX_INPUT];
 int jumlah_riwayat = 0;
+
+// Helper: cek apakah token merupakan operator shell
+int adalah_operator(const char *token) {
+    return strcmp(token, ">") == 0 ||
+           strcmp(token, "|") == 0 ||
+           strcmp(token, "&") == 0;
+}
+
+// Helper: cek apakah perintah termasuk perintah bawaan (built-in)
+int adalah_builtin(const char *cmd) {
+    return strcmp(cmd, "exit") == 0 ||
+           strcmp(cmd, "cd") == 0 ||
+           strcmp(cmd, "history") == 0;
+}
 
 // 1. Menyimpan perintah ke daftar riwayat
 void simpan_riwayat(const char *perintah) {
@@ -56,6 +71,18 @@ void pecah_input(char *baris, char **args) {
 // 5. Menangani perintah bawaan (exit, cd, history)
 // Nilai balik: -1 keluar shell, 1 perintah bawaan selesai, 0 bukan bawaan
 int tangani_builtin(char **args) {
+    if (!adalah_builtin(args[0])) {
+        return 0;
+    }
+
+    // Tolak penggunaan operator '|', '>', atau '&' pada perintah bawaan
+    for (int i = 1; args[i] != NULL; i++) {
+        if (adalah_operator(args[i])) {
+            printf("mysh: perintah bawaan '%s' tidak mendukung operator |, >, atau &\n", args[0]);
+            return 1;
+        }
+    }
+
     if (strcmp(args[0], "exit") == 0) {
         printf("Dadah..\n");
         return -1;
@@ -95,6 +122,21 @@ void jalankan_pipe(char **args, int pipe_idx) {
         return;
     }
 
+    // Validasi: tolak multi-pipe atau kombinasi '|' dengan '>' / '&'
+    for (int j = 0; args[j] != NULL; j++) {
+        if (j == pipe_idx) {
+            continue;
+        }
+        if (strcmp(args[j], "|") == 0) {
+            printf("mysh: hanya mendukung satu tingkat pipe (contoh: ls | grep txt)\n");
+            return;
+        }
+        if (strcmp(args[j], ">") == 0 || strcmp(args[j], "&") == 0) {
+            printf("mysh: operator pipe '|' tidak dapat digabung dengan '>' atau '&'\n");
+            return;
+        }
+    }
+
     args[pipe_idx] = NULL;
 
     char *args2[MAX_ARGS];
@@ -118,6 +160,7 @@ void jalankan_pipe(char **args, int pipe_idx) {
         close(fd[1]);
         return;
     } else if (pid1 == 0) {
+        signal(SIGINT, SIG_DFL);
         dup2(fd[1], STDOUT_FILENO);
         close(fd[0]);
         close(fd[1]);
@@ -134,6 +177,7 @@ void jalankan_pipe(char **args, int pipe_idx) {
         waitpid(pid1, NULL, 0);
         return;
     } else if (pid2 == 0) {
+        signal(SIGINT, SIG_DFL);
         dup2(fd[0], STDIN_FILENO);
         close(fd[0]);
         close(fd[1]);
@@ -144,8 +188,12 @@ void jalankan_pipe(char **args, int pipe_idx) {
 
     close(fd[0]);
     close(fd[1]);
-    waitpid(pid1, NULL, 0);
-    waitpid(pid2, NULL, 0);
+    int status1 = 0, status2 = 0;
+    waitpid(pid1, &status1, 0);
+    waitpid(pid2, &status2, 0);
+    if (WIFSIGNALED(status1) || WIFSIGNALED(status2)) {
+        printf("\n");
+    }
 }
 
 // 8. Menjalankan perintah tunggal (mendukung redirect '>' dan background '&')
@@ -175,6 +223,12 @@ void jalankan_perintah(char **args) {
             if (args[j + 1] == NULL) {
                 printf("mysh: butuh nama file setelah >\n");
                 syntax_error = 1;
+            } else if (adalah_operator(args[j + 1])) {
+                printf("mysh: nama file tidak valid setelah >\n");
+                syntax_error = 1;
+            } else if (args[j + 2] != NULL) {
+                printf("mysh: format redirect salah (contoh: ls > hasil.txt)\n");
+                syntax_error = 1;
             } else {
                 file_output = args[j + 1];
                 args[j] = NULL;
@@ -194,6 +248,11 @@ void jalankan_perintah(char **args) {
     if (pid < 0) {
         perror("fork");
     } else if (pid == 0) {
+        // Proses foreground tetap merespons Ctrl+C; background mengabaikan SIGINT
+        if (!is_background) {
+            signal(SIGINT, SIG_DFL);
+        }
+
         if (file_output != NULL) {
             int fd = open(file_output, O_WRONLY | O_CREAT | O_TRUNC, 0644);
             if (fd < 0) {
@@ -213,6 +272,9 @@ void jalankan_perintah(char **args) {
         } else {
             int status;
             waitpid(pid, &status, 0);
+            if (WIFSIGNALED(status)) {
+                printf("\n");
+            }
         }
     }
 }
@@ -221,6 +283,9 @@ int main(void) {
     char baris[MAX_INPUT];
     char baris_asli[MAX_INPUT];
     char *args[MAX_ARGS];
+
+    // Proses induk shell mengabaikan SIGINT agar Ctrl+C tidak mematikan mysh
+    signal(SIGINT, SIG_IGN);
 
     while (1) {
         // Bersihkan proses background yang sudah selesai sebelum menampilkan prompt
@@ -234,7 +299,10 @@ int main(void) {
             break;
         }
 
-        baris[strcspn(baris, "\n")] = '\0';
+        // Bersihkan juga proses background yang selesai saat shell menunggu input
+        bersihkan_zombie();
+
+        baris[strcspn(baris, "\r\n")] = '\0';
 
         // Salin teks utuh SEBELUM strtok() memotongnya dengan '\0'
         strcpy(baris_asli, baris);
